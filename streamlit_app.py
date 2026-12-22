@@ -1,368 +1,247 @@
-
-import streamlit as st
+import io
 import sqlite3
-import pandas as pd
-from datetime import date
-import json
+from contextlib import closing
+from datetime import date, timedelta
 
-st.set_page_config(
-    page_title="Loan Recovery Management",
-    page_icon="🏦",
-    layout="wide"
-)
+import pandas as pd
+import streamlit as st
+
+st.set_page_config(page_title="Loan Recovery Management", page_icon="🏦", layout="wide")
 
 DB = "recovery_management.db"
+NOTICE_DAYS = 35
 
-# ---------------- DATABASE ----------------
+# Menu label -> (action name, status options)
+ACTIONS = {
+    "35 days notice": ("35 Days Notice", ["Draft", "Published", "Expired", "Settled"]),
+    "Blacklisting": ("Blacklisting", ["Pending", "Submitted", "Blacklisted", "Rejected", "Released"]),
+    "DCGF claim": ("DCGF Claim", ["Pending", "Submitted", "Approved", "Received", "Rejected"]),
+    "Write-off": ("Write-off", ["Pending", "Recommended", "Approved", "Completed", "Rejected"]),
+}
 
-def connect():
-    return sqlite3.connect(DB, check_same_thread=False)
+LABELS = {
+    "member_id": "Member ID", "borrower_name": "Borrower", "account_no": "Account no.",
+    "province": "Province", "area": "Area office", "branch": "Branch",
+    "outstanding": "Outstanding (Rs.)", "overdue": "Overdue (Rs.)", "phone": "Contact",
+    "action": "Action", "action_date": "Date", "status": "Status",
+    "amount": "Amount (Rs.)", "reference": "Reference", "remarks": "Remarks",
+}
 
-def initialize():
-    con = connect()
-    cur = con.cursor()
+st.markdown("""
+<style>
+[data-testid="stSidebar"] {background:#0f2a43;}
+[data-testid="stSidebar"] * {color:#eef3f8;}
+[data-testid="stMetric"] {border:1px solid rgba(128,128,128,.3);
+    border-top:3px solid #b3202a; border-radius:6px; padding:12px 16px;}
+h1 {font-size:1.8rem;}
+</style>
+""", unsafe_allow_html=True)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS borrowers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            member_id TEXT UNIQUE,
-            borrower_name TEXT,
-            account_no TEXT UNIQUE,
-            province TEXT,
-            area TEXT,
-            branch TEXT,
-            outstanding REAL,
-            overdue REAL,
-            phone TEXT
-        )
-    """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            account_no TEXT,
-            action TEXT,
-            action_date TEXT,
-            status TEXT,
-            amount REAL,
-            reference TEXT,
-            remarks TEXT
-        )
-    """)
+# ---------- Database ----------
+def run(sql, params=()):
+    with closing(sqlite3.connect(DB)) as con, con:
+        con.execute(sql, params)
 
-    con.commit()
-    con.close()
 
-initialize()
+def query(sql, params=()):
+    with closing(sqlite3.connect(DB)) as con:
+        return pd.read_sql_query(sql, con, params=params)
 
-def get_borrowers():
-    con = connect()
-    df = pd.read_sql_query("SELECT * FROM borrowers", con)
-    con.close()
-    return df
 
-def get_history(account):
-    con = connect()
-    df = pd.read_sql_query(
-        "SELECT * FROM history WHERE account_no=? ORDER BY id DESC",
-        con, params=(account,)
-    )
-    con.close()
-    return df
+run("""CREATE TABLE IF NOT EXISTS borrowers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, member_id TEXT UNIQUE, borrower_name TEXT,
+    account_no TEXT UNIQUE, province TEXT, area TEXT, branch TEXT,
+    outstanding REAL, overdue REAL, phone TEXT)""")
+run("""CREATE TABLE IF NOT EXISTS history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, account_no TEXT, action TEXT,
+    action_date TEXT, status TEXT, amount REAL, reference TEXT, remarks TEXT)""")
 
-# ---------------- SIDEBAR ----------------
 
-st.sidebar.markdown("## 🏦 NMB Recovery Portal")
-st.sidebar.caption("Loan Recovery & Legal Action Tracking")
-
-menu = st.sidebar.radio(
-    "MAIN MENU",
-    [
-        "📊 Dashboard",
-        "👤 Borrower Registration",
-        "📁 Loan Account Profile",
-        "📢 35 Days Notice",
-        "🚫 Blacklisting",
-        "🛡️ DCGF Claim",
-        "📝 Write-off",
-        "📜 Recovery History",
-        "📥 Reports & Export"
-    ]
-)
-
-borrowers = get_borrowers()
-
-# ---------------- DASHBOARD ----------------
-
-if menu == "📊 Dashboard":
-
-    st.title("Recovery Management Dashboard")
-    st.caption("Complete Loan Recovery & Legal Action Monitoring")
-
-    con = connect()
-    total = pd.read_sql_query(
-        "SELECT COUNT(*) AS n FROM borrowers", con
-    ).iloc[0]["n"]
-
-    actions = pd.read_sql_query(
-        "SELECT action, status, amount FROM history", con
-    )
-    con.close()
-
-    def count_action(action):
-        return len(actions[actions["action"] == action])
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Borrowers", total)
-    c2.metric("35 Days Notice", count_action("35 Days Notice"))
-    c3.metric("Blacklisting", count_action("Blacklisting"))
-    c4.metric("DCGF Claims", count_action("DCGF Claim"))
-
-    c5, c6 = st.columns(2)
-    c5.metric("Write-off Records", count_action("Write-off"))
-    c6.metric(
-        "Total Outstanding",
-        f"Rs. {borrowers['outstanding'].sum():,.0f}"
-        if not borrowers.empty else "Rs. 0"
-    )
-
-    st.subheader("Action Status Summary")
-    if not actions.empty:
-        st.bar_chart(actions.groupby("action").size())
-        st.dataframe(actions, use_container_width=True)
+# ---------- Helpers ----------
+def show(df):
+    if df.empty:
+        st.info("No records yet.")
     else:
-        st.info("No recovery action records available.")
+        st.dataframe(df.drop(columns="id", errors="ignore").rename(columns=LABELS),
+                     hide_index=True, width="stretch")
 
-# ---------------- BORROWER REGISTRATION ----------------
 
-elif menu == "👤 Borrower Registration":
+def flash(message):
+    st.session_state["flash"] = message
+    st.rerun()
 
-    st.title("Borrower Registration")
 
+def pick_account(df):
+    names = dict(zip(df["account_no"], df["borrower_name"]))
+    return st.selectbox("Loan account (type to search)", list(names),
+                        format_func=lambda a: f"{a}  |  {names[a]}")
+
+
+def history_of(account):
+    return query("SELECT * FROM history WHERE account_no=? ORDER BY action_date DESC, id DESC",
+                 (account,))
+
+
+def notice_deadlines(history, borrowers):
+    """Accounts whose latest 35 days notice is still 'Published'."""
+    notices = history[history["action"] == "35 Days Notice"]
+    latest = notices.sort_values("id").groupby("account_no").tail(1)
+    open_ = latest[latest["status"] == "Published"].merge(
+        borrowers[["account_no", "borrower_name", "branch"]], on="account_no")
+    if open_.empty:
+        return open_
+    deadline = pd.to_datetime(open_["action_date"]) + timedelta(days=NOTICE_DAYS)
+    open_["Deadline"] = deadline.dt.date
+    open_["Days left"] = (deadline - pd.Timestamp(date.today())).dt.days
+    cols = ["account_no", "borrower_name", "branch", "action_date", "Deadline", "Days left"]
+    return open_[cols].sort_values("Days left")
+
+
+def to_excel(sheets):
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for name, df in sheets.items():
+            df.drop(columns="id").rename(columns=LABELS).to_excel(writer, sheet_name=name, index=False)
+            ws = writer.sheets[name]
+            for column in ws.columns:
+                ws.column_dimensions[column[0].column_letter].width = 20
+                for cell in column:
+                    if cell.data_type == "f":  # keep typed text from running as a formula
+                        cell.data_type = "s"
+    return buffer.getvalue()
+
+
+# ---------- Sidebar ----------
+st.sidebar.markdown("## 🏦 NMB Recovery Portal")
+st.sidebar.caption("Loan recovery and legal action tracking")
+menu = st.sidebar.radio("Menu", ["Dashboard", "Register borrower", "Account profile",
+                                 *ACTIONS, "Recovery history", "Reports"])
+
+borrowers = query("SELECT * FROM borrowers ORDER BY borrower_name")
+history = query("SELECT * FROM history ORDER BY id DESC")
+
+st.title({"Dashboard": "Recovery dashboard", "Reports": "Reports and export"}.get(menu, menu))
+if "flash" in st.session_state:
+    st.success(st.session_state.pop("flash"))
+
+if borrowers.empty and menu not in ("Dashboard", "Register borrower", "Reports"):
+    st.info("Register a borrower first.")
+    st.stop()
+
+# ---------- Pages ----------
+if menu == "Dashboard":
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Borrowers", len(borrowers))
+    c2.metric("Total outstanding", f"Rs. {borrowers['outstanding'].sum():,.0f}")
+    c3.metric("Total overdue", f"Rs. {borrowers['overdue'].sum():,.0f}")
+
+    # Count accounts, not rows, so repeated updates are not counted twice
+    for col, (action, _) in zip(st.columns(4), ACTIONS.values()):
+        col.metric(f"{action} (accounts)",
+                   history.loc[history["action"] == action, "account_no"].nunique())
+
+    st.subheader("35 days notice deadlines")
+    deadlines = notice_deadlines(history, borrowers)
+    if not deadlines.empty:
+        overdue_count = int((deadlines["Days left"] < 0).sum())
+        if overdue_count:
+            st.error(f"{overdue_count} notice(s) past the {NOTICE_DAYS} day deadline.")
+    show(deadlines)
+
+    st.subheader("Current status by action")
+    if not history.empty:
+        latest = history.sort_values("id").groupby(["account_no", "action"]).tail(1)
+        st.dataframe(pd.crosstab(latest["action"], latest["status"]), width="stretch")
+    else:
+        st.info("No recovery actions recorded yet.")
+
+elif menu == "Register borrower":
     with st.form("borrower_form"):
-
         c1, c2 = st.columns(2)
-
-        member_id = c1.text_input("Member ID *")
-        borrower_name = c2.text_input("Borrower Name *")
-
-        account_no = c1.text_input("Loan Account Number *")
-        phone = c2.text_input("Contact Number")
-
-        province = c1.text_input("Province")
-        area = c2.text_input("Area Office")
-
-        branch = c1.text_input("Branch")
-        outstanding = c2.number_input(
-            "Outstanding Amount", min_value=0.0
-        )
-
-        overdue = c1.number_input(
-            "Overdue Amount", min_value=0.0
-        )
-
-        save = st.form_submit_button("Save Borrower")
-
-        if save:
-            if not member_id or not borrower_name or not account_no:
-                st.error("Please fill all mandatory fields.")
+        data = {
+            "member_id": c1.text_input("Member ID *"),
+            "borrower_name": c2.text_input("Borrower name *"),
+            "account_no": c1.text_input("Loan account number *"),
+            "phone": c2.text_input("Contact number"),
+            "province": c1.selectbox("Province", ["Koshi", "Madhesh", "Bagmati", "Gandaki",
+                                                  "Lumbini", "Karnali", "Sudurpashchim"]),
+            "area": c2.text_input("Area office"),
+            "branch": c1.text_input("Branch"),
+            "outstanding": c2.number_input("Outstanding amount (Rs.)", min_value=0.0),
+            "overdue": c1.number_input("Overdue amount (Rs.)", min_value=0.0),
+        }
+        if st.form_submit_button("Save borrower", type="primary"):
+            data = {k: v.strip() if isinstance(v, str) else v for k, v in data.items()}
+            if not (data["member_id"] and data["borrower_name"] and data["account_no"]):
+                st.error("Fill in Member ID, Borrower name and Loan account number.")
             else:
                 try:
-                    con = connect()
-                    con.execute("""
-                        INSERT INTO borrowers
-                        (member_id, borrower_name, account_no,
-                         province, area, branch, outstanding,
-                         overdue, phone)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (
-                        member_id, borrower_name, account_no,
-                        province, area, branch, outstanding,
-                        overdue, phone
-                    ))
-                    con.commit()
-                    con.close()
-                    st.success("Borrower registered successfully.")
-                    st.rerun()
+                    run(f"INSERT INTO borrowers ({','.join(data)}) "
+                        f"VALUES ({','.join('?' * len(data))})", tuple(data.values()))
+                    flash("Borrower saved.")
                 except sqlite3.IntegrityError:
-                    st.error("Member ID or Account Number already exists.")
+                    st.error("This Member ID or account number is already registered.")
 
-# ---------------- ACCOUNT PROFILE ----------------
+elif menu == "Account profile":
+    account = pick_account(borrowers)
+    r = borrowers[borrowers["account_no"] == account].iloc[0]
+    st.subheader(r["borrower_name"])
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Member ID", r["member_id"])
+    c2.metric("Outstanding", f"Rs. {r['outstanding']:,.0f}")
+    c3.metric("Overdue", f"Rs. {r['overdue']:,.0f}")
+    st.caption(f"Branch: {r['branch']}, Area office: {r['area']}, "
+               f"Province: {r['province']}, Contact: {r['phone']}")
 
-elif menu == "📁 Loan Account Profile":
+    with st.expander("Update amounts and contact"):
+        with st.form(f"edit_{account}"):
+            outstanding = st.number_input("Outstanding (Rs.)", min_value=0.0, value=float(r["outstanding"]))
+            overdue = st.number_input("Overdue (Rs.)", min_value=0.0, value=float(r["overdue"]))
+            phone = st.text_input("Contact number", value=r["phone"] or "")
+            if st.form_submit_button("Save changes", type="primary"):
+                run("UPDATE borrowers SET outstanding=?, overdue=?, phone=? WHERE account_no=?",
+                    (outstanding, overdue, phone.strip(), account))
+                flash("Changes saved.")
 
-    st.title("Loan Account Profile")
+    st.subheader("Recovery history")
+    show(history_of(account))
 
-    if borrowers.empty:
-        st.info("Register a borrower first.")
-    else:
-        account = st.selectbox(
-            "Select Loan Account",
-            borrowers["account_no"].tolist()
-        )
+elif menu in ACTIONS:
+    action, statuses = ACTIONS[menu]
+    # Outside the form so borrower details refresh when the account changes
+    account = pick_account(borrowers)
+    r = borrowers[borrowers["account_no"] == account].iloc[0]
+    st.info(f"{r['borrower_name']}, {r['branch']} branch. Outstanding Rs. {r['outstanding']:,.0f}")
 
-        record = borrowers[
-            borrowers["account_no"] == account
-        ].iloc[0]
+    with st.form("action_form", clear_on_submit=True):
+        c1, c2 = st.columns(2)
+        action_date = c1.date_input("Action date", date.today())
+        status = c2.selectbox("Status", statuses)
+        amount = c1.number_input("Amount (Rs.)", min_value=0.0)
+        reference = c2.text_input("Reference, letter or voucher number")
+        remarks = st.text_area("Remarks")
+        if st.form_submit_button("Save record", type="primary"):
+            run("""INSERT INTO history (account_no, action, action_date, status,
+                   amount, reference, remarks) VALUES (?,?,?,?,?,?,?)""",
+                (account, action, str(action_date), status, amount, reference.strip(), remarks.strip()))
+            flash("Record saved.")
 
-        st.subheader(record["borrower_name"])
+    st.subheader("Previous records for this account")
+    past = history_of(account)
+    show(past[past["action"] == action])
 
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Member ID", record["member_id"])
-        c2.metric("Outstanding", f"Rs. {record['outstanding']:,.0f}")
-        c3.metric("Overdue", f"Rs. {record['overdue']:,.0f}")
+elif menu == "Recovery history":
+    show(history_of(pick_account(borrowers)))
 
-        st.write("**Branch:**", record["branch"])
-        st.write("**Area Office:**", record["area"])
-        st.write("**Province:**", record["province"])
-        st.write("**Account Number:**", record["account_no"])
-
-        st.subheader("Complete Recovery History")
-        st.dataframe(get_history(account), use_container_width=True)
-
-# ---------------- ACTION TRACKING ----------------
-
-elif menu in [
-    "📢 35 Days Notice",
-    "🚫 Blacklisting",
-    "🛡️ DCGF Claim",
-    "📝 Write-off"
-]:
-
-    action_map = {
-        "📢 35 Days Notice": "35 Days Notice",
-        "🚫 Blacklisting": "Blacklisting",
-        "🛡️ DCGF Claim": "DCGF Claim",
-        "📝 Write-off": "Write-off"
-    }
-
-    action = action_map[menu]
-    st.title(action + " Tracking")
-
-    if borrowers.empty:
-        st.warning("Please register a borrower first.")
-    else:
-        with st.form("action_form"):
-
-            account = st.selectbox(
-                "Loan Account Number",
-                borrowers["account_no"].tolist()
-            )
-
-            selected = borrowers[
-                borrowers["account_no"] == account
-            ].iloc[0]
-
-            st.info(
-                f"Borrower: {selected['borrower_name']} | "
-                f"Branch: {selected['branch']}"
-            )
-
-            action_date = st.date_input("Action Date", date.today())
-
-            if action == "35 Days Notice":
-                st.caption("Record notice publication and expiry details.")
-                status = st.selectbox(
-                    "Notice Status",
-                    ["Draft", "Published", "Expired", "Settled"]
-                )
-            elif action == "Blacklisting":
-                status = st.selectbox(
-                    "Blacklisting Status",
-                    ["Pending", "Submitted", "Blacklisted",
-                     "Rejected", "Released"]
-                )
-            elif action == "DCGF Claim":
-                status = st.selectbox(
-                    "DCGF Claim Status",
-                    ["Pending", "Submitted", "Approved",
-                     "Received", "Rejected"]
-                )
-            else:
-                status = st.selectbox(
-                    "Write-off Status",
-                    ["Pending", "Recommended", "Approved",
-                     "Completed", "Rejected"]
-                )
-
-            amount = st.number_input(
-                "Amount (NPR)", min_value=0.0
-            )
-
-            reference = st.text_input(
-                "Reference / Letter / Voucher Number"
-            )
-
-            remarks = st.text_area("Remarks")
-
-            save_action = st.form_submit_button("Save Record")
-
-            if save_action:
-                con = connect()
-                con.execute("""
-                    INSERT INTO history
-                    (account_no, action, action_date,
-                     status, amount, reference, remarks)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    account, action, str(action_date),
-                    status, amount, reference, remarks
-                ))
-                con.commit()
-                con.close()
-
-                st.success("Record saved successfully.")
-                st.rerun()
-
-# ---------------- RECOVERY HISTORY ----------------
-
-elif menu == "📜 Recovery History":
-
-    st.title("Complete Recovery History")
-
-    if borrowers.empty:
-        st.info("No borrower records available.")
-    else:
-        account = st.selectbox(
-            "Search Loan Account",
-            borrowers["account_no"].tolist()
-        )
-
-        st.dataframe(
-            get_history(account),
-            use_container_width=True
-        )
-
-# ---------------- REPORTS ----------------
-
-elif menu == "📥 Reports & Export":
-
-    st.title("Reports & Data Export")
-
-    borrowers = get_borrowers()
-
-    con = connect()
-    history = pd.read_sql_query(
-        "SELECT * FROM history", con
-    )
-    con.close()
-
-    st.subheader("Borrower Records")
-    st.dataframe(borrowers, use_container_width=True)
-
-    st.download_button(
-        "Download Borrower Excel",
-        data=borrowers.to_csv(index=False).encode("utf-8-sig"),
-        file_name="borrower_records.csv",
-        mime="text/csv"
-    )
-
-    st.subheader("Recovery Action Records")
-    st.dataframe(history, use_container_width=True)
-
-    st.download_button(
-        "Download Recovery History",
-        data=history.to_csv(index=False).encode("utf-8-sig"),
-        file_name="recovery_history.csv",
-        mime="text/csv"
-    )
+else:
+    chosen = st.multiselect("Branch (leave empty for all)",
+                            sorted(borrowers["branch"].dropna().unique()))
+    b = borrowers[borrowers["branch"].isin(chosen)] if chosen else borrowers
+    h = history[history["account_no"].isin(b["account_no"])]
+    st.subheader("Borrowers")
+    show(b)
+    st.subheader("Recovery actions")
+    show(h)
+    st.download_button("Download Excel report", to_excel({"Borrowers": b, "History": h}),
+                       file_name=f"recovery_report_{date.today()}.xlsx", type="primary")
